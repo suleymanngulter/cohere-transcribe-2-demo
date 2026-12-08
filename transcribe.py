@@ -114,7 +114,7 @@ def parse_args() -> argparse.Namespace:
     )
 
     args = parser.parse_args()
-    source_count = sum([args.audio is not None, args.demo, args.mic])
+    source_count = sum([bool(args.audio), args.demo, args.mic])
     if source_count == 0:
         parser.error("provide an audio file path/URL, --demo, or --mic.")
     if source_count > 1:
@@ -122,8 +122,8 @@ def parse_args() -> argparse.Namespace:
     if args.duration is not None:
         if not args.mic:
             parser.error("--duration can only be used with --mic.")
-        if args.duration <= 0:
-            parser.error("--duration must be greater than 0.")
+        if args.duration < MIN_AUDIO_SECONDS:
+            parser.error(f"--duration must be at least {MIN_AUDIO_SECONDS} seconds.")
     return args
 
 
@@ -170,6 +170,9 @@ def run_mic_loop(transcriber: Transcriber, args: argparse.Namespace) -> int:
         while True:
             audio_np = record_from_mic(args.duration)
             if audio_np is None or audio_np.shape[0] < int(SAMPLE_RATE * MIN_AUDIO_SECONDS):
+                if args.duration is not None:
+                    print("Recording too short, no transcript produced.", file=sys.stderr)
+                    return 1
                 print("Recording too short, skipping.\n")
             else:
                 print(f"Captured {audio_np.shape[0] / SAMPLE_RATE:.2f}s of audio. Transcribing...")
