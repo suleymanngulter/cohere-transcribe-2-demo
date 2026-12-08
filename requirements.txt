@@ -1,3 +1,4 @@
 transformers[torch,audio] @ git+https://github.com/huggingface/transformers
 soundfile
 librosa
+sounddevice

@@ -5,6 +5,7 @@ Local Speech-to-Text (ASR) CLI demo for **[Cohere Transcribe 2](https://cohere.c
 ## Features
 
 - Runs **100% locally** (CPU or CUDA GPU) using open-weight Apache 2.0 models
+- **Live microphone mode** (`--mic`) — press Enter to start/stop speaking, or use `--duration` for timed capture
 - Defaults to **Cohere Transcribe 2 Nano (450M)** for fast local/CPU inference, with `--model` flag to switch to the **2B** model
 - Supports automatic language detection or explicit language codes (`--language`)
 - Supports `clean` and `verbatim` transcript modes (`--mode`)
@@ -18,6 +19,18 @@ uv pip install -r requirements.txt
 ```
 
 ## Usage
+
+Live microphone transcription (press Enter to start/stop):
+
+```bash
+python transcribe.py --mic
+```
+
+Fixed-duration microphone capture (e.g., 5 seconds):
+
+```bash
+python transcribe.py --mic --duration 5
+```
 
 Run with the built-in sample audio:
 
