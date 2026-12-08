@@ -1,6 +1,7 @@
 """Local speech-to-text transcription using Cohere Transcribe 2 (Hugging Face Transformers)."""
 
 import argparse
+from dataclasses import dataclass
 import sys
 import time
 import numpy as np
@@ -9,10 +10,55 @@ from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
 DEFAULT_MODEL = "CohereLabs/cohere-transcribe-2.0-nano"
 SAMPLE_RATE = 16000
+MIN_AUDIO_SECONDS = 0.2
 DEMO_AUDIO_URL = (
     "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/"
     "resolve/main/fleurs_en_us_test_0346.wav"
 )
+
+
+@dataclass(frozen=True)
+class Transcriber:
+    """Loaded ASR model bundle and inference helper."""
+
+    processor: AutoProcessor
+    model: AutoModelForSpeechSeq2Seq
+    device: str
+    dtype: torch.dtype
+
+    @classmethod
+    def from_pretrained(cls, model_id: str, device: str, dtype: torch.dtype) -> "Transcriber":
+        processor = AutoProcessor.from_pretrained(model_id)
+        model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, dtype=dtype).to(device)
+        model.eval()
+        return cls(processor=processor, model=model, device=device, dtype=dtype)
+
+    def transcribe(
+        self,
+        audio_input: str | np.ndarray,
+        language: str | None,
+        mode: str,
+    ) -> tuple[str, float]:
+        """Run inference on an audio path/URL or 16 kHz mono numpy array."""
+        inputs = self.processor.apply_transcription_request(
+            audio=audio_input,
+            language=language,
+            transcript_mode=mode,
+        ).to(self.device, dtype=self.dtype)
+
+        start_time = time.perf_counter()
+        with torch.inference_mode():
+            outputs = self.model.generate(**inputs)
+        elapsed = time.perf_counter() - start_time
+
+        decode_kwargs: dict = {"skip_special_tokens": True}
+        if "audio_chunk_index" in inputs:
+            decode_kwargs["audio_chunk_index"] = inputs["audio_chunk_index"]
+
+        transcript = self.processor.decode(outputs, **decode_kwargs)
+        if isinstance(transcript, list):
+            transcript = transcript[0]
+        return transcript, elapsed
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,44 +112,25 @@ def parse_args() -> argparse.Namespace:
         choices=["auto", "cpu", "cuda"],
         help="Device to run inference on (default: auto).",
     )
-    return parser.parse_args()
+
+    args = parser.parse_args()
+    source_count = sum([args.audio is not None, args.demo, args.mic])
+    if source_count == 0:
+        parser.error("provide an audio file path/URL, --demo, or --mic.")
+    if source_count > 1:
+        parser.error("audio path, --demo, and --mic are mutually exclusive.")
+    if args.duration is not None:
+        if not args.mic:
+            parser.error("--duration can only be used with --mic.")
+        if args.duration <= 0:
+            parser.error("--duration must be greater than 0.")
+    return args
 
 
 def resolve_device(requested: str) -> tuple[str, torch.dtype]:
     if requested == "cuda" or (requested == "auto" and torch.cuda.is_available()):
         return "cuda", torch.bfloat16
     return "cpu", torch.float32
-
-
-def transcribe_audio(
-    processor: AutoProcessor,
-    model: AutoModelForSpeechSeq2Seq,
-    audio_input: str | np.ndarray,
-    language: str | None,
-    mode: str,
-    device: str,
-    dtype: torch.dtype,
-) -> tuple[str, float]:
-    """Run model inference on an audio path/URL or 16 kHz mono numpy array."""
-    inputs = processor.apply_transcription_request(
-        audio=audio_input,
-        language=language,
-        transcript_mode=mode,
-    ).to(device, dtype=dtype)
-
-    t0 = time.perf_counter()
-    with torch.inference_mode():
-        outputs = model.generate(**inputs)
-    elapsed = time.perf_counter() - t0
-
-    decode_kwargs: dict = {"skip_special_tokens": True}
-    if "audio_chunk_index" in inputs:
-        decode_kwargs["audio_chunk_index"] = inputs["audio_chunk_index"]
-
-    transcript = processor.decode(outputs, **decode_kwargs)
-    if isinstance(transcript, list):
-        transcript = transcript[0]
-    return transcript, elapsed
 
 
 def record_from_mic(duration: float | None) -> np.ndarray | None:
@@ -119,7 +146,7 @@ def record_from_mic(duration: float | None) -> np.ndarray | None:
             dtype="float32",
         )
         sd.wait()
-        return frames.squeeze()
+        return frames.reshape(-1)
 
     chunks: list[np.ndarray] = []
 
@@ -134,29 +161,21 @@ def record_from_mic(duration: float | None) -> np.ndarray | None:
 
     if not chunks:
         return None
-    return np.concatenate(chunks, axis=0).squeeze()
+    return np.concatenate(chunks, axis=0).reshape(-1)
 
 
-def run_mic_loop(
-    processor: AutoProcessor,
-    model: AutoModelForSpeechSeq2Seq,
-    args: argparse.Namespace,
-    device: str,
-    dtype: torch.dtype,
-) -> int:
+def run_mic_loop(transcriber: Transcriber, args: argparse.Namespace) -> int:
     print("\nLive microphone mode ready.")
     try:
         while True:
             audio_np = record_from_mic(args.duration)
-            if audio_np is None or len(audio_np) < SAMPLE_RATE * 0.2:
+            if audio_np is None or audio_np.shape[0] < int(SAMPLE_RATE * MIN_AUDIO_SECONDS):
                 print("Recording too short, skipping.\n")
-                continue
+            else:
+                print(f"Captured {audio_np.shape[0] / SAMPLE_RATE:.2f}s of audio. Transcribing...")
+                transcript, elapsed = transcriber.transcribe(audio_np, args.language, args.mode)
+                print(f"Done in {elapsed:.2f}s\n--- Transcript ---\n{transcript}\n")
 
-            print(f"Captured {len(audio_np) / SAMPLE_RATE:.2f}s of audio. Transcribing...")
-            transcript, elapsed = transcribe_audio(
-                processor, model, audio_np, args.language, args.mode, device, dtype
-            )
-            print(f"Done in {elapsed:.2f}s\n--- Transcript ---\n{transcript}\n")
             if args.duration is not None:
                 break
     except KeyboardInterrupt:
@@ -166,27 +185,18 @@ def run_mic_loop(
 
 def main() -> int:
     args = parse_args()
-    if not args.mic and not args.demo and not args.audio:
-        print("Error: provide an audio file path/URL, --demo, or --mic.", file=sys.stderr)
-        return 1
-
     device, dtype = resolve_device(args.device)
     print(f"Loading model '{args.model}' on {device} ({dtype})...")
-    t0 = time.perf_counter()
-
-    processor = AutoProcessor.from_pretrained(args.model)
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(args.model, dtype=dtype).to(device)
-    model.eval()
-    print(f"Model loaded in {time.perf_counter() - t0:.2f}s")
+    start_time = time.perf_counter()
+    transcriber = Transcriber.from_pretrained(args.model, device, dtype)
+    print(f"Model loaded in {time.perf_counter() - start_time:.2f}s")
 
     if args.mic:
-        return run_mic_loop(processor, model, args, device, dtype)
+        return run_mic_loop(transcriber, args)
 
     audio_source = DEMO_AUDIO_URL if args.demo else args.audio
     print(f"Transcribing: {audio_source}")
-    transcript, elapsed = transcribe_audio(
-        processor, model, audio_source, args.language, args.mode, device, dtype
-    )
+    transcript, elapsed = transcriber.transcribe(audio_source, args.language, args.mode)
     print(f"Done in {elapsed:.2f}s\n")
     print("--- Transcript ---")
     print(transcript)
