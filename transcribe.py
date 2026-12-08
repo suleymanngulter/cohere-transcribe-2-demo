@@ -78,11 +78,11 @@ def main() -> int:
     model.eval()
     print(f"Model loaded in {time.perf_counter() - t0:.2f}s")
 
-    request_kwargs: dict = {"audio": audio_source}
-    if args.language:
-        request_kwargs["language"] = args.language
-    if args.mode:
-        request_kwargs["transcript_mode"] = args.mode
+    request_kwargs: dict = {
+        "audio": audio_source,
+        "language": args.language,
+        "transcript_mode": args.mode,
+    }
 
     inputs = processor.apply_transcription_request(**request_kwargs).to(device, dtype=dtype)
 
